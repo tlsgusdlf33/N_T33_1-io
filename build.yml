@@ -1,0 +1,93 @@
+# 주간 점검 날짜: 2026-12-24
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/build.yml"]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 비공개 저장소 가져오기
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/N_T33_1
+          token: ${{ secrets.N_T33_1_TOKEN }}
+          path: private
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Gradle 설정
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: 서버 엔진 테스트
+        working-directory: private/server
+        run: node test/run.mjs
+      - name: 보안 검사 (키·비밀·비밀번호 패턴)
+        working-directory: private
+        run: |
+          if find . -name "*.keystore" -o -name "*.jks" -o -name "*.p12" -o -name "*.pem" | grep .; then
+            echo "키 파일 발견"; exit 1
+          fi
+          if grep -RInE "(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|AKIA[0-9A-Z]{16}|storePassword|keyPassword)" server android pc; then
+            echo "비밀 값으로 보이는 패턴 발견"; exit 1
+          fi
+          echo "보안 검사 통과"
+      - name: 안드로이드 빌드 (디버그 서명 APK + 릴리스 R8 확인)
+        working-directory: private/android
+        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
+      - name: 파일명에 버전 표시
+        working-directory: private
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk "personalshield-0.1.0-build${{ github.run_number }}-debug.apk"
+          ls -la personalshield-*.apk
+      - name: Go 설정
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: PC 클라이언트 테스트·빌드 (Windows 단일 exe)
+        working-directory: private/pc
+        run: |
+          go vet ./...
+          go test ./...
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "../personalshield-0.1.0-build${{ github.run_number }}-pc.exe" .
+          ls -la ../personalshield-*-pc.exe
+      - name: 비공개 릴리스 업로드 (최신본만 유지)
+        env:
+          GH_TOKEN: ${{ secrets.N_T33_1_TOKEN }}
+        working-directory: private
+        run: |
+          APK="personalshield-0.1.0-build${{ github.run_number }}-debug.apk"
+          EXE="personalshield-0.1.0-build${{ github.run_number }}-pc.exe"
+          if gh release view latest --repo tlsgusdlf33/N_T33_1 >/dev/null 2>&1; then
+            # 기존 자산 전부 삭제 후 새 파일만 올린다
+            gh release view latest --repo tlsgusdlf33/N_T33_1 --json assets -q '.assets[].name' | while read -r a; do
+              [ -n "$a" ] && gh release delete-asset latest "$a" --repo tlsgusdlf33/N_T33_1 --yes || true
+            done
+            gh release upload latest "$APK" "$EXE" --repo tlsgusdlf33/N_T33_1
+          else
+            gh release create latest "$APK" "$EXE" --repo tlsgusdlf33/N_T33_1 --title "개인방패 최신본" --notes "개인방패 0.1.0 build ${{ github.run_number }} (APK 디버그 서명, PC exe 서명 없음, 서버 미배포)"
+          fi
+          # latest 외 릴리스 삭제
+          gh release list --repo tlsgusdlf33/N_T33_1 --json tagName -q '.[].tagName' | while read -r t; do
+            if [ "$t" != "latest" ] && [ -n "$t" ]; then
+              gh release delete "$t" --repo tlsgusdlf33/N_T33_1 --yes --cleanup-tag || true
+            fi
+          done
+      - name: 이전 실행 기록 삭제 (현재 실행은 다음 빌드 때 삭제)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs?per_page=100" \
+            -q '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id' | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" || true
+          done
+          echo "이전 실행 기록 삭제 완료 (현재 실행 1개는 다음 빌드 때 삭제)"
